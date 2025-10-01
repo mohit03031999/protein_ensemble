@@ -1,0 +1,17 @@
+pdb_id,chain_id,h5_path,num_models,num_residues,miss_frac,method
+7t2f,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/7t2f_A_ensemble.h5,20,53,0.0,NMR
+2kxn,B,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2kxn_B_ensemble.h5,12,95,0.0,NMR
+8j3v,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/8j3v_A_ensemble.h5,15,60,0.0,NMR
+5b88,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/5b88_A_ensemble.h5,20,85,0.0,NMR
+2js0,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2js0_A_ensemble.h5,20,61,0.0,NMR
+2lt1,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2lt1_A_ensemble.h5,20,75,0.0,NMR
+2em1,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2em1_A_ensemble.h5,20,44,0.0,NMR
+5x6t,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/5x6t_A_ensemble.h5,20,53,0.0,NMR
+7xx8,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/7xx8_A_ensemble.h5,20,90,0.0,NMR
+2dn6,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2dn6_A_ensemble.h5,20,115,0.0,NMR
+1q02,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/1q02_A_ensemble.h5,27,52,0.0,NMR
+2emh,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2emh_A_ensemble.h5,20,46,0.0,NMR
+2kt8,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2kt8_A_ensemble.h5,20,76,0.0,NMR
+1wi0,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/1wi0_A_ensemble.h5,20,113,0.0,NMR
+2m8j,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/2m8j_A_ensemble.h5,20,43,0.0,NMR
+5nwm,A,/home/mohit/protein_ensemble/protein_ensemble_dataset/processed/5nwm_A_ensemble.h5,20,132,0.0,NMR
