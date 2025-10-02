@@ -63,14 +63,12 @@ def run_epoch(model, loader, opt, device, klw_g, klw_l, w_pair, pair_stride,
 
             # Print detailed loss info
             with torch.no_grad():
-                rmsd = torch.sqrt(loss_dict['reconstruction'])
-                print(f"RMSD: {rmsd:.2f} Å | dih_cons: {loss_dict['dihedral_consistency']:.4f} | "
+                print(f"RMSD: {loss_dict['reconstruction']:.2f} Å | dih_cons: {loss_dict['dihedral_consistency']:.4f} | "
                       f"omega: {loss_dict['omega_trans']:.4f} | Rama: {loss_dict['ramachandran']:.4f}")
 
             if train:
                 opt.zero_grad()
                 loss.backward()
-                # More aggressive gradient clipping for stability
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 opt.step()
 
@@ -84,11 +82,6 @@ def run_epoch(model, loader, opt, device, klw_g, klw_l, w_pair, pair_stride,
         tot_dih  += loss_dict['dihedral_total'].item() * bs
         tot_rama += loss_dict['ramachandran'].item() * bs
         n += bs
-
-    if n == 0:
-        print("Warning: No valid batches processed in epoch")
-        return dict(loss=float('inf'), rec=float('inf'), pair=float('inf'),
-                    klg=float('inf'), kll=float('inf'), dihedral=float('inf'), rama=float('inf'))
     
     return dict(
         loss=tot/n, 

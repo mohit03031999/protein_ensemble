@@ -74,10 +74,7 @@ class EGNLayer(nn.Module):
 
         # Coordinate update: sum_j w_ij * (x_i - x_j)
         w_ij = self.phi_x(m_ij)                                     # [E, 1]
-        
-        # Clamp weights to prevent explosive updates
-        w_ij = torch.clamp(w_ij, -0.5, 0.5)
-        
+              
         coord_delta = torch.zeros_like(x)                            # [N, 3]
         coord_delta.index_add_(0, row, w_ij * rel)
 
@@ -85,7 +82,7 @@ class EGNLayer(nn.Module):
             coord_delta = coord_delta * degree_inv[:, None]
 
         # Scale down coordinate updates to prevent instability
-        coord_delta = coord_delta * 0.05
+        coord_delta = coord_delta * 0.3
         x = x + coord_delta
         return h, x
 
@@ -217,8 +214,8 @@ class SE3EquivariantDecoder(nn.Module):
         super().__init__()
         self.decoder = EGNNDecoder(
                 z_g=z_g, z_l=z_l, state_dim=state_dim,
-                hidden_dim=max(64, hidden // 2),
-                num_layers=6, max_neighbors=20,
+                hidden_dim=max(128, hidden // 2),
+                num_layers=6, max_neighbors=40,
                 dropout=dropout, center_every_layer=True, degree_normalize=True
             )
 

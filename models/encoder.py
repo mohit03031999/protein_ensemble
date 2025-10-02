@@ -117,7 +117,7 @@ class DihedralAwareEncoder(nn.Module):
         B, L = coords.shape[:2]
         
         # Simple scaling without destroying coordinate meaning
-        coord_feat = self.coord_proj(coords * 0.1)    # [B, L, d_model//4] - gentle scaling
+        coord_feat = self.coord_proj(coords)    # [B, L, d_model//4] - gentle scaling
         dihedral_feat = self.dihedral_proj(dihedrals)  # [B, L, d_model//4]
         
         # Handle sequence embeddings

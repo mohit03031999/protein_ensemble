@@ -152,6 +152,12 @@ class EnsembleDataset(Dataset):
 
         coords = torch.from_numpy(coords_np).float()          # [L,3]
         mask   = torch.from_numpy(mask_np.astype(np.float32)) # [L]
+
+        valid_coords = coords[mask.bool()]
+        if len(valid_coords) > 0:
+            centroid = valid_coords.mean(dim=0)
+            coords = coords - centroid
+            
         state  = torch.tensor(st, dtype=torch.long)
         seqemb = None
         if e["seq"] is not None:

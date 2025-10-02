@@ -37,12 +37,12 @@ def main():
     ap.add_argument("--decoder_hidden", type=int, default=256, help="Hidden dimension for decoder")
 
     # Loss weights
-    ap.add_argument("--pair_stride", type=int, default=8)
-    ap.add_argument("--w_pair", type=float, default=0.1)
+    ap.add_argument("--pair_stride", type=int, default=4)
+    ap.add_argument("--w_pair", type=float, default=0.5)
     ap.add_argument("--kl_warmup_epochs", type=int, default=100)
     ap.add_argument("--klw_global", type=float, default=1.0)
     ap.add_argument("--klw_local", type=float, default=0.1)
-    ap.add_argument("--w_dihedral", type=float, default=0.05, help="Weight for dihedral consistency loss")
+    ap.add_argument("--w_dihedral", type=float, default=0.1, help="Weight for dihedral consistency loss")
     ap.add_argument("--w_rama", type=float, default=0.01, help="Weight for Ramachandran loss")
 
     # Runtime
