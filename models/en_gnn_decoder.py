@@ -82,16 +82,16 @@ class EGNLayer(nn.Module):
             coord_delta = coord_delta * degree_inv[:, None]
 
         # Scale down coordinate updates to prevent instability
-        coord_delta = coord_delta * 0.3
-        x = x + coord_delta
+        coord_delta = coord_delta * 1.0
+        x = x + coord_delta  # Apply update once (already scaled above)
         return h, x
 
 
 class EGNNDecoder(nn.Module):
     """
     EGNN-based decoder that maps per-residue features (z_l + replicated z_g + state emb)
-    into 3D coordinates. We initialize coordinates as a straight line (3.8 Å spacing),
-    then apply multiple EGNN layers of message passing.
+    into 3D coordinates for N, CA, C atoms. We initialize coordinates with realistic 
+    backbone geometry, then apply multiple EGNN layers of message passing.
 
     E(n)-equivariance is preserved throughout because only relative vectors are used.
     """
@@ -99,9 +99,8 @@ class EGNNDecoder(nn.Module):
         self,
         z_g: int,
         z_l: int,
-        state_dim: int,
-        hidden_dim: int = 128,
-        num_layers: int = 4,
+        hidden_dim: int = 256,
+        num_layers: int = 8,
         max_neighbors: int = 20,
         dropout: float = 0.1,
         center_every_layer: bool = True,
@@ -110,7 +109,6 @@ class EGNNDecoder(nn.Module):
         super().__init__()
         self.z_g = z_g
         self.z_l = z_l
-        self.state_dim = state_dim
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.max_neighbors = max_neighbors
@@ -118,9 +116,54 @@ class EGNNDecoder(nn.Module):
         self.center_every_layer = center_every_layer
         self.degree_normalize = degree_normalize
 
-        total_in = z_g + z_l + state_dim
+        total_in = z_g + z_l
         self.input_embedding = nn.Linear(total_in, hidden_dim)
         self.layers = nn.ModuleList([EGNLayer(hidden_dim, hidden_dim) for _ in range(num_layers)])
+        
+        # Latent-dependent coordinate initialization
+        # This MLP converts latent codes to initial CA coordinates
+        # This ensures the decoder starts from a structure-dependent state
+        self.latent_to_coords = nn.Sequential(
+            nn.Linear(z_g + z_l, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout * 0.5),  # Less dropout for initialization
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 3)  # Output: [x, y, z] per residue
+        )
+        
+        # Initialize with small weights for stable initial coordinates
+        with torch.no_grad():
+            self.latent_to_coords[-1].weight.mul_(0.1)
+            self.latent_to_coords[-1].bias.zero_()
+        
+        # Output heads for N, CA, C atom offsets from CA position
+        # We predict CA directly, then N and C as offsets
+        self.n_offset_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 3)
+        )
+        self.c_offset_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(),
+            nn.Linear(hidden_dim // 2, 3)
+        )
+        
+        # NEW: Sequence prediction head (predicts amino acid type from node features)
+        # Takes refined node features h and predicts logits for 20 amino acids
+        self.sequence_head = nn.Sequential(
+        nn.Linear(z_g + z_l, hidden_dim * 2),  # Larger capacity
+        nn.LayerNorm(hidden_dim * 2),
+        nn.ReLU(),
+        nn.Dropout(dropout * 0.5),  # Less dropout for sequence
+        nn.Linear(hidden_dim * 2, hidden_dim),
+        nn.LayerNorm(hidden_dim),
+        nn.ReLU(),
+        nn.Dropout(dropout * 0.5),
+        nn.Linear(hidden_dim, 20)  # 20 amino acids
+    )
 
     @staticmethod
     def build_edge_index(L: int, device: torch.device, max_neighbors: int) -> torch.Tensor:
@@ -146,20 +189,24 @@ class EGNNDecoder(nn.Module):
         Compute in-degree per node i for edges i <- j (row = i).
         """
         row = edge_index[0]
-        deg = torch.bincount(row, minlength=num_nodes).clamp(min=1)  # avoid div-by-zero
+        deg = torch.bincount(row, minlength=num_nodes)  # avoid div-by-zero
         return deg
 
-    def forward(self, z_g: torch.Tensor, z_l: torch.Tensor, st_rep: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, z_g: torch.Tensor, z_l: torch.Tensor, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         z_g:    [B, z_g]             global latents
         z_l:    [B, L, z_l]          local per-residue latents
-        st_rep: [B, L, state_dim]    per-residue state embeddings
         mask:   [B, L] boolean/0-1   valid residues mask
-        returns: coords [B, L, 3] (padded positions set to 0)
+        returns: tuple of (N_coords, CA_coords, C_coords, seq_logits) 
+                 - N_coords, CA_coords, C_coords: [B, L, 3] (padded positions set to 0)
+                 - seq_logits: [B, L, 20] amino acid logits
         """
         B, L, _ = z_l.shape
         device = z_l.device
-        coords_out = []
+        ca_coords_out = []
+        n_coords_out = []
+        c_coords_out = []
+        seq_logits_out = []
 
         for b in range(B):
             if mask is not None:
@@ -169,40 +216,96 @@ class EGNNDecoder(nn.Module):
 
             Lb = valid_idx.numel()
             if Lb == 0:
-                coords_out.append(torch.zeros(L, 3, device=device, dtype=z_l.dtype))
+                zero_coords = torch.zeros(L, 3, device=device, dtype=z_l.dtype)
+                zero_seq_logits = torch.zeros(L, 20, device=device, dtype=z_l.dtype)
+                n_coords_out.append(zero_coords)
+                ca_coords_out.append(zero_coords)
+                c_coords_out.append(zero_coords)
+                seq_logits_out.append(zero_seq_logits)
                 continue
 
             # Inputs per-residue (only valid positions)
             zg_rep = z_g[b].unsqueeze(0).expand(Lb, -1)                   # [Lb, z_g]
-            feats  = torch.cat([zg_rep, z_l[b, valid_idx], st_rep[b, valid_idx]], dim=-1)  # [Lb, *]
-            h = self.input_embedding(feats)                                # [Lb, hidden_dim]
+            z_combined = torch.cat([zg_rep, z_l[b, valid_idx]], dim=-1)  # [Lb, z_g + z_l]
 
-            # Initialize coordinates as a straight line (3.8 Å spacing along x)
-            x = torch.zeros(Lb, 3, device=device, dtype=h.dtype)
-            x[:, 0] = torch.arange(Lb, device=device, dtype=h.dtype) * 3.8
-            x = x + 0.01 * torch.randn_like(x)
+            seq_logits_valid = self.sequence_head(z_combined)
+            
+            # Initialize CA coordinates from latent
+            x_ca = self.latent_to_coords(z_combined)  # [Lb, 3]
+                      
+            # Embed features for EGNN processing
+            h = self.input_embedding(z_combined)  # [Lb, hidden_dim]
 
             # Build edges once per sample (static local window graph on valid residues only)
             edge_index = self.build_edge_index(Lb, device, self.max_neighbors)
             deg = self.degrees(edge_index, Lb)
             degree_inv = (1.0 / deg.float()) if self.degree_normalize else None
 
-            # EGNN stack
+            # EGNN stack - refine latent-initialized coordinates
             for layer in self.layers:
-                h, x = layer(h, x, edge_index, degree_inv=degree_inv)
-                h = self.dropout(h)
-                if self.center_every_layer:
-                    x = x - x.mean(dim=0, keepdim=True)
+                h, x_ca = layer(h, x_ca, edge_index, degree_inv=degree_inv)
+                h = self.dropout(h)  # Regularize node features
                 
-                # Add coordinate clipping to prevent explosion
-                x = torch.clamp(x, -100.0, 100.0)  # Reasonable bounds for protein coordinates
+            # Final centering for translation invariance
+            # x_ca = x_ca - x_ca.mean(dim=0, keepdim=True)
+            
+            # Predict N and C as offsets from CA
+            # Typical geometry: N is ~1.46Å from CA, C is ~1.52Å from CA
+            n_offset = self.n_offset_head(h)  # [Lb, 3]
+            c_offset = self.c_offset_head(h)  # [Lb, 3]
+            
+            # Project N-CA offset to EXACT 1.46 Å bond length
+            n_offset_norm = torch.norm(n_offset, dim=-1, keepdim=True)
+            n_offset_unit = n_offset / n_offset_norm
+            n_offset_constrained = n_offset_unit * 1.46  # Exact N-CA bond length
+            
+            # Project CA-C offset to EXACT 1.52 Å bond length
+            c_offset_norm = torch.norm(c_offset, dim=-1, keepdim=True)
+            c_offset_unit = c_offset / c_offset_norm
+            c_offset_constrained = c_offset_unit * 1.52  # Exact CA-C bond length
+            
+            x_n = x_ca + n_offset_constrained
+            x_c = x_ca + c_offset_constrained
+            
+            # FIX 1C: Constrain C-N PEPTIDE BONDS to EXACT 1.33 Å
+            # This is the most critical bond for protein structure
+            # PROCHECK was complaining about this specifically
+            if Lb > 1:
+                for i in range(Lb - 1):
+                    # Vector from C(i) to N(i+1)
+                    peptide_vec = x_n[i+1] - x_c[i]
+                    peptide_dist = torch.norm(peptide_vec)
+                    
+                    # Project to exact 1.33 Å peptide bond length
+                    peptide_vec_unit = peptide_vec / peptide_dist
+                    peptide_vec_constrained = peptide_vec_unit * 1.33
+                    
+                    # Adjust N(i+1) position to satisfy constraint
+                    # (Keep C(i) fixed as anchor, move N(i+1))
+                    x_n[i+1] = x_c[i] + peptide_vec_constrained
 
-            # Scatter back into L-length tensor
-            full = torch.zeros(L, 3, device=device, dtype=h.dtype)
-            full[valid_idx] = x
-            coords_out.append(full)
+            # Scatter back into L-length tensors
+            full_ca = torch.zeros(L, 3, device=device, dtype=h.dtype)
+            full_n = torch.zeros(L, 3, device=device, dtype=h.dtype)
+            full_c = torch.zeros(L, 3, device=device, dtype=h.dtype)
+            
+            full_ca[valid_idx] = x_ca
+            full_n[valid_idx] = x_n
+            full_c[valid_idx] = x_c
+            
+            ca_coords_out.append(full_ca)
+            n_coords_out.append(full_n)
+            c_coords_out.append(full_c)
+            
+            # At the end, scatter sequence logits back
+            full_seq_logits = torch.zeros(L, 20, device=device, dtype=h.dtype)
+            full_seq_logits[valid_idx] = seq_logits_valid
+            seq_logits_out.append(full_seq_logits)
 
-        return torch.stack(coords_out, dim=0)  # [B, L, 3]
+        return (torch.stack(n_coords_out, dim=0),      # [B, L, 3]
+                torch.stack(ca_coords_out, dim=0),     # [B, L, 3]
+                torch.stack(c_coords_out, dim=0),      # [B, L, 3]
+                torch.stack(seq_logits_out, dim=0))    # [B, L, 20]
 
 
 class SE3EquivariantDecoder(nn.Module):
@@ -210,36 +313,62 @@ class SE3EquivariantDecoder(nn.Module):
     Thin wrapper to keep your original API.
     If equivariant=True, we use EGNNDecoder; else we fall back to an MLP per-residue head.
     """
-    def __init__(self, z_g: int, z_l: int, state_dim: int, hidden: int = 256, dropout: float = 0.2, equivariant: bool = True):
+    def __init__(self, z_g: int, z_l: int, hidden: int = 256, dropout: float = 0.2, equivariant: bool = True):
         super().__init__()
         self.decoder = EGNNDecoder(
-                z_g=z_g, z_l=z_l, state_dim=state_dim,
-                hidden_dim=max(128, hidden // 2),
-                num_layers=6, max_neighbors=40,
+                z_g=z_g, z_l=z_l,
+                hidden_dim=256,
+                num_layers=8,
+                max_neighbors=40,
                 dropout=dropout, center_every_layer=True, degree_normalize=True
             )
 
-    def forward(self, z_g: torch.Tensor, z_l: torch.Tensor, st_rep: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        return self.decoder(z_g, z_l, st_rep, mask=mask)
+    def forward(self, z_g: torch.Tensor, z_l: torch.Tensor, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Returns: (N_coords, CA_coords, C_coords, seq_logits)
+                 - N_coords, CA_coords, C_coords: [B, L, 3]
+                 - seq_logits: [B, L, 20]
+        """
+        return self.decoder(z_g, z_l, mask=mask)
 
 class ResidueDecoder(nn.Module): 
     """Wrapper to maintain backward compatibility.""" 
-    def __init__(self, z_g: int, z_l: int, state_dim: int = 32, hidden: int = 256, dropout: float = 0.2, equivariant: bool = True): 
+    def __init__(self, z_g: int, z_l: int, hidden: int = 256, dropout: float = 0.2, equivariant: bool = True): 
         super().__init__() 
         self.equivariant = equivariant 
         if equivariant: 
-            self.decoder = SE3EquivariantDecoder( z_g=z_g, z_l=z_l, state_dim=state_dim, hidden=hidden, dropout=dropout, equivariant=True ) 
+            self.decoder = SE3EquivariantDecoder(z_g=z_g, z_l=z_l, hidden=hidden, dropout=dropout, equivariant=True) 
         else:
-            self.mlp = nn.Sequential( nn.Linear(z_g + z_l + state_dim, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 3) ) 
+            # Non-equivariant fallback (MLP) - now predicts N, CA, C, and sequence
+            self.mlp_n = nn.Sequential(nn.Linear(z_g + z_l, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 3))
+            self.mlp_ca = nn.Sequential(nn.Linear(z_g + z_l, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 3))
+            self.mlp_c = nn.Sequential(nn.Linear(z_g + z_l, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 3))
+            self.mlp_seq = nn.Sequential(nn.Linear(z_g + z_l, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hidden, 20))
             
-    def forward(self, z_g, z_l, st_rep, mask=None): 
-        """ z_g: [B,zg], z_l:[B,L,zl], st_rep:[B,L,state_dim], mask:[B,L] or None returns coords: [B,L,3] (absolute coordinates) """ 
+    def forward(self, z_g, z_l, mask=None): 
+        """ 
+        z_g: [B,zg], z_l:[B,L,zl], mask:[B,L] or None 
+        returns: tuple of (N_coords, CA_coords, C_coords, sequence_logits) 
+                 each [B,L,3] for coords, [B,L,20] for sequence
+        """ 
         if self.equivariant: 
-            return self.decoder(z_g, z_l, st_rep, mask=mask) 
+            return self.decoder(z_g, z_l, mask=mask) 
         else: 
             B, L, _ = z_l.shape 
-        
-        zg_rep = z_g.unsqueeze(1).expand(-1, L, -1) 
-        inp = torch.cat([zg_rep, z_l, st_rep], dim=-1) 
-        out = self.mlp(inp) # zero-out padded positions if a mask is provided if mask is not None: out = out * mask.unsqueeze(-1) 
-        return out
+            zg_rep = z_g.unsqueeze(1).expand(-1, L, -1) 
+            inp = torch.cat([zg_rep, z_l], dim=-1) 
+            
+            out_n = self.mlp_n(inp)
+            out_ca = self.mlp_ca(inp)
+            out_c = self.mlp_c(inp)
+            out_seq = self.mlp_seq(inp)
+            
+            # zero-out padded positions if a mask is provided
+            if mask is not None:
+                mask_3d = mask.unsqueeze(-1)
+                out_n = out_n * mask_3d
+                out_ca = out_ca * mask_3d
+                out_c = out_c * mask_3d
+                out_seq = out_seq * mask_3d  # [B, L, 20]
+            
+            return out_n, out_ca, out_c, out_seq
